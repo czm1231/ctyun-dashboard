@@ -689,6 +689,20 @@
           <textarea class="form-control" id="user-notify-content-tpl" rows="2" placeholder="{content}"></textarea>
           <div class="form-text">支持插值变量：<code>{title}</code>、<code>{content}</code>、<code>{account}</code>、<code>{task}</code>、<code>{status}</code>、<code>{time}</code></div>
         </div>
+        <div class="form-group">
+          <label>通知类型（可单独关闭不需要的类型）</label>
+          <div style="display:flex; gap:8px; margin-bottom:8px;">
+            <button class="btn btn-sm" type="button" onclick="setAllUserNotifyTypes(true)">全选</button>
+            <button class="btn btn-sm" type="button" onclick="setAllUserNotifyTypes(false)">全不选</button>
+          </div>
+          <div id="user-notify-types" style="max-height: 220px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 13px;"></div>
+          <div class="form-text">被关闭的类型将不再推送到您的通道；“立即测试推送”不受此限制。</div>
+        </div>
+        <div class="form-group">
+          <label>每日定时汇总汇报时间 (北京时间)</label>
+          <input type="text" class="form-control" id="user-notify-summary-time" placeholder="23:00">
+          <div class="form-text">格式 HH:MM，可填写多个时间用逗号分隔（如 09:00,23:00）；需保持上方「每日定时汇总汇报」类型勾选。</div>
+        </div>
         <div style="display:flex; justify-content:flex-end; margin-top:4px;">
           <button class="btn btn-sm btn-success" type="button" onclick="testUserNotify()">📨 立即测试推送</button>
         </div>

@@ -284,7 +284,7 @@ class EcloudClient {
       this.metrics.needsInteractiveLogin = true;
       this.metrics.lastHeartbeatResult = '需要短信验证码，请在「移动公众」面板完成登录';
       this._log(`⚠️ 服务端要求短信验证（分支: ${status}），后台无法自动完成，请在界面上完成登录`, 'warning');
-      this._notifyOnce('⚠️ 移动公众需要短信验证', `账号 [${this.account.name || this.account.user}] 登录需要短信验证码，请打开面板完成一次登录，之后可长期自动保活。`);
+      this._notifyOnce('⚠️ 移动公众需要短信验证', `账号 [${this.account.name || this.account.user}] 登录需要短信验证码，请打开面板完成一次登录，之后可长期自动保活。`, 'ecloud_sms_verify');
       throw new Error(`需要交互式短信验证: ${status}`);
     }
     this.metrics.needsInteractiveLogin = false;
@@ -347,10 +347,10 @@ class EcloudClient {
     return s.length >= 7 ? `${s.slice(0, 3)}****${s.slice(-4)}` : '***';
   }
 
-  _notifyOnce(title, content) {
+  _notifyOnce(title, content, notifyType = '') {
     if (this._suspendedNotified) return;
     this._suspendedNotified = true;
-    try { this.sendNotification(this.account, title, content); } catch (e) { /* 通知失败不影响主流程 */ }
+    try { this.sendNotification(this.account, title, content, notifyType ? { type: notifyType } : {}); } catch (e) { /* 通知失败不影响主流程 */ }
   }
 
   // ---------------------------------------------------------------- 桌面列表

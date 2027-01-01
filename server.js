@@ -21,6 +21,7 @@ const { performCagAuthHold } = require('./app/ydpc/cag_client');
 const { YdpcClient } = require('./app/ydpc/ydpc_client');
 const { EcloudClient, LOG_SOURCE: ECLOUD_LOG_SOURCE, INTERACTIVE_BRANCHES } = require('./app/ecloud/ecloud_client');
 const { LogPersister } = require('./app/persist_log');
+const { NOTIFY_TYPES, normalizeNotifyTypes, normalizeDailySummaryTime, isNotifyTypeEnabled } = require('./app/notify_types');
 
 // 全局异常拦截看门狗 (确保守护服务长期稳定运行不宕机)
 // 【2026-09-27 退出取证】现场：面板曾静默死亡一次（exit=1、stdout/stderr 零输出、
@@ -553,10 +554,30 @@ function canUserAccessAccount(session, account) {
   return account.ownerId === session.userId;
 }
 
+// 归一化用户通知配置（补齐通知类型开关与每日汇总时间，兼容旧数据）
+function normalizeUserNotifyConfig(notify) {
+  const n = notify || {};
+  return {
+    enabled: !!n.enabled,
+    channel: n.channel || 'webhook',
+    webhookUrl: String(n.webhookUrl || '').trim(),
+    secret: String(n.secret || '').trim(),
+    customTitleTemplate: String(n.customTitleTemplate || '').trim(),
+    customContentTemplate: String(n.customContentTemplate || '').trim(),
+    types: normalizeNotifyTypes(n.types),
+    dailySummaryTime: normalizeDailySummaryTime(n.dailySummaryTime)
+  };
+}
+
 // Webhook 通知服务（支持完全自定义标题与内容模板及参数替换，集成 SSRF 防护）
 async function sendNotification(settings, title, content, extraVars = {}) {
   const notify = settings?.notify;
   if (!notify || !notify.enabled) return { success: false, message: '通知未开启' };
+
+  // 通知类型过滤：个人/系统设置里勾选关闭的类型直接跳过（未配置 types 视为全开）
+  if (extraVars && extraVars.type && !isNotifyTypeEnabled(notify, extraVars.type)) {
+    return { success: false, skipped: true, type: extraVars.type, message: '该通知类型已在设置中关闭' };
+  }
 
   const channel = notify.channel || 'webhook';
 
@@ -1311,6 +1332,12 @@ class CtYunClient {
 
     if (elapsedMin >= totalWaitMinutes) {
       onLog('Sign', `[${accName}] ⏳ 打卡复检已满 ${totalWaitMinutes} 分钟，官方任务中心仍未确认【登录AI云电脑】达成。本次打卡判定为【未达成】——不再重试认领，等待用户客户端登录或下一次调度。`, 'warning');
+      sendAccountNotification(
+        this.account,
+        `❌ 登录打卡未达成 - ${accName}`,
+        `账号【${accName}】今日登录AI云电脑打卡在复检窗口（${totalWaitMinutes} 分钟）内仍未获官方任务中心确认，判定为【未达成】。系统不再重复认领，请检查客户端登录状态或等待下一次调度。`,
+        { account: accName, task: '登录打卡', status: '未达成', type: 'task_sign_fail' }
+      );
       this.clearSignVerify();
       return;
     }
@@ -1332,7 +1359,7 @@ class CtYunClient {
           this.account.stats.lastSignTime = nowStr;
           saveConfig(appConfig);
           onLog('Sign', `🎉 官方任务中心已确认【登录AI云电脑】达成 (+100积分)！打卡完成时间 ${nowStr}。`, 'success');
-          sendAccountNotification(this.account, `✅ 登录打卡达成 - ${accName}`, `账号【${accName}】今日登录AI云电脑任务已完成，100 积分已到账！`);
+          sendAccountNotification(this.account, `✅ 登录打卡达成 - ${accName}`, `账号【${accName}】今日登录AI云电脑任务已完成，100 积分已到账！`, { account: accName, task: '登录打卡', status: '成功', type: 'task_sign_success' });
           this.clearSignVerify();
           return;
         }
@@ -1560,7 +1587,7 @@ class CtYunClient {
       this.account,
       `⚠️ 天翼云账号凭据失效 - ${accName}`,
       `账号【${accName}】的登录凭据已完全过期或失效 (${reason})。系统已自动停止无效重试，请前往 Web 控制台重新验证登录。`,
-      { account: accName, task: '凭据维护', status: '会话失效' }
+      { account: accName, task: '凭据维护', status: '会话失效', type: 'session_expired' }
     );
   }
 
@@ -2188,7 +2215,8 @@ class CtYunClient {
         sendAccountNotification(
           this.account,
           `⚡ 云电脑电源控制生效 - ${accName}`,
-          `已成功向云电脑 [${accName}] 下达【${actionCn}】电源指令，天翼云已确认执行。`
+          `已成功向云电脑 [${accName}] 下达【${actionCn}】电源指令，天翼云已确认执行。`,
+          { account: accName, task: '电源控制', status: actionCn, type: 'power_event' }
         );
         return { success: true, message: `云电脑【${actionCn}】指令已成功下发并生效！` };
       } else {
@@ -2684,7 +2712,8 @@ class CtYunClient {
                       sendAccountNotification(
                         this.account,
                         `🎉 挂机1小时任务达成 - ${accName}`,
-                        `账号【${accName}】今日使用 AI 云电脑达到 1 小时任务已完成，100 积分已入账！`
+                        `账号【${accName}】今日使用 AI 云电脑达到 1 小时任务已完成，100 积分已入账！`,
+                        { account: accName, task: '挂机1小时', status: '达成', type: 'task_hang_success' }
                       );
                       endSession('Today Hang Goal Achieved');
                     } else {
@@ -3195,7 +3224,8 @@ class CtYunClient {
         sendAccountNotification(
           this.account,
           `⚠️ 天翼云保活中断告警 - ${accName}`,
-          `账号 [${accName}] 的云电脑长连接中断: ${err.message}，守护程序正在自动拉起重试。`
+          `账号 [${accName}] 的云电脑长连接中断: ${err.message}，守护程序正在自动拉起重试。`,
+          { account: accName, task: '保活守护', status: '异常', type: 'keepalive_fail' }
         );
 
         await new Promise(r => setTimeout(r, 10000));
@@ -3307,6 +3337,102 @@ if (require.main === module) {
   setTimeout(initAllKeepAlive, 2000);
 }
 
+// ==========================================================
+// 每日定时汇总汇报：按每个用户个人设置里的 dailySummaryTime（默认 23:00，可逗号分隔多个时间点）
+// 在对应分钟触达，汇总其名下账号的任务达成 / 积分 / 保活状态。
+// ==========================================================
+const dailySummarySentKeys = new Set();
+let dailySummarySentDate = '';
+
+function buildDailySummaryContent(accList, dateStr) {
+  const lines = [`📅 每日定时汇总汇报 (${dateStr})`, ''];
+  for (const acc of accList) {
+    const client = clientInstances.get(acc.id);
+    const platform = acc.platform === 'ydpc' ? '移动爱家' : acc.platform === 'ecloud' ? '移动公众' : '天翼云';
+    const stats = acc.stats || {};
+    lines.push(`▪ 账号【${acc.name || acc.user}】（${platform}）${acc.enabled === false ? ' [已停用]' : ''}`);
+
+    if (acc.platform === 'ydpc') {
+      const vms = acc.vms || client?.metrics?.vms || [];
+      lines.push(`  · 云电脑数量: ${vms.length} 台`);
+      if (vms.length) {
+        const vmTxt = vms.slice(0, 5).map(vm => {
+          const nm = vm.vmName || vm.userServiceId || '未命名';
+          const st = vm.vmStatus || vm.status || vm.runStatus || '';
+          return st ? `${nm}(${st})` : nm;
+        }).join('、') + (vms.length > 5 ? ` 等 ${vms.length} 台` : '');
+        lines.push(`  · 云电脑状态: ${vmTxt}`);
+      }
+      lines.push(`  · 保活状态: ${stats.keepAliveStatus || '未知'}`);
+    } else if (acc.platform === 'ecloud') {
+      const desks = client?.metrics?.desktops || [];
+      lines.push(`  · 桌面数量: ${desks.length} 台`);
+      lines.push(`  · 保活状态: ${client?.metrics?.status || stats.keepAliveStatus || '未知'}`);
+      if (client?.metrics?.needsInteractiveLogin || stats.needsInteractiveLogin) {
+        lines.push('  · 注意: 需要交互式登录（可能需短信验证）');
+      }
+    } else {
+      const tasks = client?.metrics?.officialTasks || [];
+      const taskState = (kw) => {
+        const t = tasks.find(x => x.name && x.name.includes(kw));
+        if (!t) return '未知';
+        const done = t.status === 2 || (t.total > 0 && t.current >= t.total);
+        if (!done && kw === '使用1小时' && t.current > 0) {
+          return `进行中 ${Math.floor(t.current / 60)}/${Math.max(1, Math.floor((t.total || 3600) / 60))} 分钟`;
+        }
+        return done ? '已达成' : '未达成';
+      };
+      const points = client?.metrics?.userPoints ?? stats.points ?? 0;
+      lines.push(`  · 登录打卡: ${taskState('登录AI云电脑')} ｜ AI 对话: ${taskState('AI对话')} ｜ 挂机1小时: ${taskState('使用1小时')}`);
+      lines.push(`  · 当前积分: ${points}`);
+      lines.push(`  · 保活状态: ${stats.keepAliveStatus || client?.metrics?.status || '未知'}`);
+    }
+    lines.push('');
+  }
+  lines.push(`统计时间: ${getBeijingTimeString()} (北京时间)`);
+  return lines.join('\n');
+}
+
+async function tickDailySummary() {
+  const now = getBeijingTimeString(); // YYYY-MM-DD HH:mm:ss (北京时间)
+  const dateStr = now.slice(0, 10);
+  const hm = now.slice(11, 16);
+  if (dailySummarySentDate !== dateStr) {
+    dailySummarySentDate = dateStr;
+    dailySummarySentKeys.clear();
+  }
+  const users = appConfig.users || [];
+  for (const user of users) {
+    let targetNotify = user.notify;
+    if ((!targetNotify || !targetNotify.enabled) && user.role === 'admin' && appConfig.settings?.notify?.enabled) {
+      targetNotify = appConfig.settings.notify;
+    }
+    if (!targetNotify || !targetNotify.enabled) continue;
+    if (!isNotifyTypeEnabled(targetNotify, 'daily_summary')) continue;
+
+    const times = normalizeDailySummaryTime(targetNotify.dailySummaryTime).split(',');
+    if (!times.includes(hm)) continue;
+
+    const key = `${user.id}|${dateStr}|${hm}`;
+    if (dailySummarySentKeys.has(key)) continue;
+    dailySummarySentKeys.add(key);
+
+    const accs = (appConfig.accounts || []).filter(a => (a.ownerId || 'u_admin') === user.id);
+    if (!accs.length) continue;
+
+    try {
+      await sendNotification(
+        { notify: targetNotify },
+        `📊 每日定时汇总汇报 (${dateStr})`,
+        buildDailySummaryContent(accs, dateStr),
+        { type: 'daily_summary', account: `${accs.length} 个账号` }
+      );
+    } catch (e) {
+      appendLog('Notify', `每日汇总推送异常: ${e.message}`, 'warning');
+    }
+  }
+}
+
 // 初始化定时任务调度中心
 const taskScheduler = new TaskScheduler({
   getAccounts: () => appConfig.accounts,
@@ -3340,6 +3466,9 @@ const taskScheduler = new TaskScheduler({
 });
 if (require.main === module) {
   setTimeout(() => taskScheduler.start(), 3000);
+  // 每日定时汇总汇报巡检（每 30 秒核对一次北京时间）
+  setTimeout(() => { tickDailySummary().catch(() => {}); }, 5000);
+  setInterval(() => { tickDailySummary().catch(() => {}); }, 30000);
 }
 
 // ==========================================================
@@ -5468,13 +5597,22 @@ function rewardNeedsDesktop(prodId, prodType) {
               sendAccountNotification(
                 acc,
                 `✅ 登录打卡达成 - ${acc.name}`,
-                `账号【${acc.name}】今日登录AI云电脑任务已完成，100 积分已到账！`
+                `账号【${acc.name}】今日登录AI云电脑任务已完成，100 积分已到账！`,
+                { account: acc.name, task: '登录打卡', status: '成功', type: 'task_sign_success' }
               );
             } else if (signRes && signRes.pendingVerify) {
               appendLog('Sign', `[${acc.name}] 打卡认领已下发，官方尚未确认。已安排跨分钟复检 (期间不会重复认领，不会打扰客户端)。`, 'info');
             }
           })
-          .catch(err => appendLog('Sign', `[${acc.name}] 打卡执行异常: ${err.message}`, 'error'));
+          .catch(err => {
+            appendLog('Sign', `[${acc.name}] 打卡执行异常: ${err.message}`, 'error');
+            sendAccountNotification(
+              acc,
+              `❌ 登录打卡失败 - ${acc.name}`,
+              `账号【${acc.name}】手动执行登录打卡时发生异常: ${err.message}`,
+              { account: acc.name, task: '登录打卡', status: '失败', type: 'task_sign_fail' }
+            );
+          });
 
         // 中性返回：认领下发 ≠ 任务达成。原先此处直接回"指令已下发"并被前端渲染为成功，
         // 是历史上"页面显示成功、实际没有积分"的直接来源。
@@ -5492,15 +5630,36 @@ function rewardNeedsDesktop(prodId, prodType) {
               sendAccountNotification(
                 acc,
                 `🤖 AI对话任务达成 - ${acc.name}`,
-                `账号【${acc.name}】今日AI智能对话任务已完成，100 积分已入账！`
+                `账号【${acc.name}】今日AI智能对话任务已完成，100 积分已入账！`,
+                { account: acc.name, task: 'AI对话', status: '成功', type: 'task_ai_chat_success' }
               );
             } else if (r && r.ok === false) {
               appendLog('AIChat', `[${acc.name}] ⚠️ AI 对话请求已发出，但官方任务中心不可读 (${r.reason})，无法核对是否计入。请稍后手动刷新确认。`, 'warning');
+              sendAccountNotification(
+                acc,
+                `❌ AI对话任务未确认 - ${acc.name}`,
+                `账号【${acc.name}】AI 对话请求已发出，但官方任务中心不可读 (${r.reason})，无法核对是否达成。请稍后手动刷新确认。`,
+                { account: acc.name, task: 'AI对话', status: '未确认', type: 'task_ai_chat_fail' }
+              );
             } else {
               appendLog('AIChat', `[${acc.name}] ⚠️ AI 对话请求已发出，但官方任务中心暂未显示达成 (落账可能有延迟)。本次不判定为完成。`, 'warning');
+              sendAccountNotification(
+                acc,
+                `❌ AI对话任务未达成 - ${acc.name}`,
+                `账号【${acc.name}】AI 对话请求已发出，但官方任务中心暂未显示达成（落账可能有延迟）。请稍后刷新查看。`,
+                { account: acc.name, task: 'AI对话', status: '未达成', type: 'task_ai_chat_fail' }
+              );
             }
           })
-          .catch(err => appendLog('AIChat', `[${acc.name}] AI 对话任务异常: ${err.message}`, 'error'));
+          .catch(err => {
+            appendLog('AIChat', `[${acc.name}] AI 对话任务异常: ${err.message}`, 'error');
+            sendAccountNotification(
+              acc,
+              `❌ AI对话任务失败 - ${acc.name}`,
+              `账号【${acc.name}】AI 对话任务执行异常: ${err.message}`,
+              { account: acc.name, task: 'AI对话', status: '失败', type: 'task_ai_chat_fail' }
+            );
+          });
 
         jsonResponse(res, { message: `[${acc.name}] AI 对话已启动，结果以官方任务中心为准，请稍后刷新查看。` });
         return;
@@ -5518,7 +5677,8 @@ function rewardNeedsDesktop(prodId, prodType) {
               sendAccountNotification(
                 acc,
                 `🎉 挂机1小时任务达成 - ${acc.name}`,
-                `账号【${acc.name}】今日使用 AI 云电脑达到 1 小时任务已完成，100 积分已入账！`
+                `账号【${acc.name}】今日使用 AI 云电脑达到 1 小时任务已完成，100 积分已入账！`,
+                { account: acc.name, task: '挂机1小时', status: '达成', type: 'task_hang_success' }
               );
             } else if (r && r.ok === false) {
               appendLog('Hang', `[${acc.name}] ⚠️ 官方任务中心不可读 (${r.reason})，无法核对挂机进度。本次不判定。`, 'warning');
@@ -5527,7 +5687,15 @@ function rewardNeedsDesktop(prodId, prodType) {
               appendLog('Hang', `[${acc.name}] 本次挂机阶段结束，官方进度 ${curMin}/60 分钟，尚未达成。已按其自愈机制安排续跑。`, 'info');
             }
           })
-          .catch(err => appendLog('Hang', `[${acc.name}] 挂机守护异常: ${err.message}`, 'error'));
+          .catch(err => {
+            appendLog('Hang', `[${acc.name}] 挂机守护异常: ${err.message}`, 'error');
+            sendAccountNotification(
+              acc,
+              `❌ 挂机任务异常 - ${acc.name}`,
+              `账号【${acc.name}】挂机守护执行异常: ${err.message}`,
+              { account: acc.name, task: '挂机1小时', status: '异常', type: 'task_hang_fail' }
+            );
+          });
 
         jsonResponse(res, { message: `[${acc.name}] 挂机守护已启动，进度以官方任务中心为准，请稍后刷新查看。` });
         return;
@@ -5876,7 +6044,8 @@ function rewardNeedsDesktop(prodId, prodType) {
         sendAccountNotification(
           acc,
           `🎉 天翼云积分兑换成功 - ${acc.name}`,
-          `账号 [${acc.name}] 成功兑换 [${prodName}] x${times}，共扣除 ${totalCost} 积分。`
+          `账号 [${acc.name}] 成功兑换 [${prodName}] x${times}，共扣除 ${totalCost} 积分。`,
+          { account: acc.name, task: '积分兑换', status: '成功', points: client.metrics.userPoints || '', type: 'redeem_success' }
         );
       }
 
@@ -5896,6 +6065,12 @@ function rewardNeedsDesktop(prodId, prodType) {
           errorReason = '【目标资源不存在】未找到有效绑定的云电脑，请确认设备在线后再试。';
         }
         appendLog('Redeem', `[${acc.name}] 兑换失败: ${msg}${errorReason ? ' -> ' + errorReason : ''}`, 'error');
+        sendAccountNotification(
+          acc,
+          `❌ 天翼云积分兑换失败 - ${acc.name}`,
+          `账号 [${acc.name}] 兑换 [${prodName}] x${times} 失败: ${msg || '未成功'}${errorReason ? '\n' + errorReason : ''}`,
+          { account: acc.name, task: '积分兑换', status: isRisk ? '触发风控' : '失败', type: 'redeem_fail' }
+        );
         jsonResponse(res, {
           error: `兑换失败: ${msg || '未成功'}`,
           reason: errorReason || '天翼云服务接口返回异常',
@@ -5903,6 +6078,12 @@ function rewardNeedsDesktop(prodId, prodType) {
         }, 400);
       }
     } catch (e) {
+      sendAccountNotification(
+        acc,
+        `❌ 天翼云积分兑换失败 - ${acc.name}`,
+        `账号 [${acc.name}] 兑换下单请求异常: ${e.message}`,
+        { account: acc.name, task: '积分兑换', status: '异常', type: 'redeem_fail' }
+      );
       jsonResponse(res, { error: `下单请求异常: ${e.message}` }, 500);
     }
     return;
@@ -6112,7 +6293,14 @@ function rewardNeedsDesktop(prodId, prodType) {
       }
     }
 
+    // 通知配置做浅合并并补齐 types / dailySummaryTime，避免局部提交覆盖掉通知类型开关
+    if (body.notify && typeof body.notify === 'object') {
+      body.notify = { ...(appConfig.settings.notify || {}), ...body.notify };
+    }
     appConfig.settings = { ...appConfig.settings, ...body };
+    if (appConfig.settings.notify) {
+      appConfig.settings.notify = normalizeUserNotifyConfig(appConfig.settings.notify);
+    }
     saveConfig(appConfig);
     appendLog('System', '全局设置已更新，定时调度与配置已即时热重载生效', 'info');
 
@@ -6137,7 +6325,8 @@ function rewardNeedsDesktop(prodId, prodType) {
       sendNotification(
         appConfig.settings,
         '天翼云控制中心 - 通知配置成功',
-        '您的 Webhook / 推送通知配置已成功生效！'
+        '您的 Webhook / 推送通知配置已成功生效！',
+        { type: 'notify_config' }
       );
     }
 
@@ -6152,13 +6341,7 @@ function rewardNeedsDesktop(prodId, prodType) {
       jsonResponse(res, { error: '未授权：请登录后再操作' }, 401);
       return;
     }
-    const userNotify = authManager.getUserNotify(session.userId) || {
-      enabled: false,
-      channel: 'webhook',
-      webhookUrl: '',
-      customTitleTemplate: '',
-      customContentTemplate: ''
-    };
+    const userNotify = normalizeUserNotifyConfig(authManager.getUserNotify(session.userId));
     jsonResponse(res, userNotify);
     return;
   }
@@ -6179,11 +6362,12 @@ function rewardNeedsDesktop(prodId, prodType) {
     const ok = authManager.updateUserNotify(session.userId, body);
     if (ok) {
       appendLog('Auth', `用户 [${session.username}] 更新了个人消息通知配置`, 'info');
+      const savedNotify = normalizeUserNotifyConfig(authManager.getUserNotify(session.userId));
       if (session.role === 'admin') {
-        appConfig.settings.notify = { ...body };
+        appConfig.settings.notify = { ...savedNotify };
         saveConfig(appConfig);
       }
-      jsonResponse(res, { success: true, notify: authManager.getUserNotify(session.userId) });
+      jsonResponse(res, { success: true, notify: savedNotify });
     } else {
       jsonResponse(res, { error: '用户不存在' }, 404);
     }

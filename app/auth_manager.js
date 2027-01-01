@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const { normalizeNotifyTypes, normalizeDailySummaryTime } = require('./notify_types');
 
 function hashPassword(password, salt = 'ctyun_salt_2026') {
   return crypto.createHash('sha256').update(password + salt).digest('hex');
@@ -211,13 +212,24 @@ class AuthManager {
     const cfg = this.configManager.config;
     const user = (cfg.users || []).find(u => u.id === userId);
     if (!user) return false;
+    // 通知类型开关：请求未携带 types 时保留原有选择（旧前端/旧数据默认全开），避免保存一次配置就把用户关掉的类型重置
+    const prevTypes = user.notify?.types;
+    const types = notifyConfig && Object.prototype.hasOwnProperty.call(notifyConfig, 'types')
+      ? normalizeNotifyTypes(notifyConfig.types)
+      : normalizeNotifyTypes(prevTypes);
     user.notify = {
       enabled: !!notifyConfig?.enabled,
       channel: notifyConfig?.channel || 'webhook',
       webhookUrl: String(notifyConfig?.webhookUrl || '').trim(),
       secret: String(notifyConfig?.secret || '').trim(),
       customTitleTemplate: String(notifyConfig?.customTitleTemplate || '').trim(),
-      customContentTemplate: String(notifyConfig?.customContentTemplate || '').trim()
+      customContentTemplate: String(notifyConfig?.customContentTemplate || '').trim(),
+      types,
+      dailySummaryTime: normalizeDailySummaryTime(
+        notifyConfig && Object.prototype.hasOwnProperty.call(notifyConfig, 'dailySummaryTime')
+          ? notifyConfig.dailySummaryTime
+          : user.notify?.dailySummaryTime
+      )
     };
     this.configManager.saveConfig();
     return true;

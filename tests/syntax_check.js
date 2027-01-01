@@ -15,6 +15,7 @@ const ROOT = path.resolve(__dirname, '..');
 const FILES = [
   'server.js',
   'app/persist_log.js',
+  'app/notify_types.js',
   'app/tasks/native_tasks.js',
   'app/tasks/scheduler.js',
   'app/ydpc/ydpc_client.js',

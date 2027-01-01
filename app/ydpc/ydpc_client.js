@@ -1088,7 +1088,7 @@ class YdpcClient {
             `移动爱家已从「运行中」变为「已关机」。\n${ctx}\n\n` +
             `提示：数据面保活的 hb_recv>0 只能证明隧道通，不能证明保活有效。` +
             `请到控制台「📡 心跳保活」日志查看关机前约 15 分钟的记录（切片结束 / 重拨是否中断）。`,
-            { event: 'ydpc_keepalive_failed', accountName: name, vmName: vm.vmName || '' }
+            { event: 'ydpc_keepalive_failed', type: 'ydpc_keepalive_fail', accountName: name, vmName: vm.vmName || '' }
           );
         } catch (e) { /* 通知失败不得影响保活主流程 */ }
       }
@@ -1525,7 +1525,7 @@ class YdpcClient {
                   `❌ 保活效果核验未通过：${accName}`,
                   `独立核验发现机器在采样期间出现关机（${report.stopReason || '采样异常'}）。` +
                   `${report.firstOffSeconds !== null ? `首次离线于 ${report.firstOffSeconds}s。` : ''}\n保活可能未真正生效，请检查数据面切片 / 重拨记录。`,
-                  { event: 'ydpc_keepalive_verify_failed', accountName: accName }
+                  { event: 'ydpc_keepalive_verify_failed', type: 'ydpc_keepalive_verify_fail', accountName: accName }
                 );
               } catch (e) { /* 通知失败不阻断 */ }
             }

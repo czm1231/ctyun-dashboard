@@ -301,6 +301,31 @@ class TaskScheduler {
   }
 
   /**
+   * 任务异常统一处理：落错误日志 + 按通知类型推送失败告警
+   * @param {object} acc 账号对象
+   * @param {'sign'|'aiChat'|'hang'} taskType 任务类型
+   * @param {Error|string} err 异常
+   */
+  _notifyTaskFailure(acc, taskType, err) {
+    const meta = {
+      sign: { src: 'Sign', label: '登录打卡', type: 'task_sign_fail' },
+      aiChat: { src: 'AIChat', label: 'AI 对话', type: 'task_ai_chat_fail' },
+      hang: { src: 'Hang', label: '挂机 1 小时', type: 'task_hang_fail' }
+    }[taskType];
+    if (!meta) return;
+    const msg = (err && err.message) || String(err || '未知异常');
+    this.appendLog(meta.src, `[${acc.name}] ${meta.label}执行异常: ${msg}`, 'error');
+    try {
+      this.sendNotification(
+        acc,
+        `❌ ${meta.label}任务失败 - ${acc.name}`,
+        `账号【${acc.name}】${meta.label}执行异常: ${msg}`,
+        { type: meta.type, account: acc.name, task: meta.label, status: '失败' }
+      );
+    } catch (e) { /* 通知失败不得影响调度主流程 */ }
+  }
+
+  /**
    * 30 秒巡检看门狗：负责准点分钟匹配、高级 Cron 触发以及热更新重调度
    */
   async heartbeatTick() {
@@ -350,7 +375,7 @@ class TaskScheduler {
                   this.saveConfig();
                 }
               })
-              .catch(() => {});
+              .catch((e) => this._notifyTaskFailure(acc, 'sign', e));
           }
         }
       }
@@ -366,7 +391,7 @@ class TaskScheduler {
                 this.saveConfig();
               }
             })
-            .catch(() => {});
+            .catch((e) => this._notifyTaskFailure(acc, 'sign', e));
         }
       }
     }
@@ -560,6 +585,7 @@ class TaskScheduler {
               }
             } catch (e) {
               this.appendLog('Sign', `[${acc.name}] 打卡未达标: ${e.message}`, 'error');
+              this._notifyTaskFailure(acc, 'sign', e);
             }
             await sleepStepJitter(acc.name, '打卡 -> AI 对话');
           }
@@ -576,6 +602,7 @@ class TaskScheduler {
               accSummary.aiChat = true;
             } catch (e) {
               this.appendLog('AIChat', `[${acc.name}] AI 对话未达标: ${e.message}`, 'error');
+              this._notifyTaskFailure(acc, 'aiChat', e);
             }
             await sleepStepJitter(acc.name, 'AI 对话 -> 挂机检测');
           }
@@ -591,6 +618,7 @@ class TaskScheduler {
               accSummary.hang = (hangRes && hangRes.isCompleted === true);
             } catch (e) {
               this.appendLog('Hang', `[${acc.name}] 挂机状态检测异常: ${e.message}`, 'error');
+              this._notifyTaskFailure(acc, 'hang', e);
             }
             if (acc.features?.autoRedeem) {
               await sleepStepJitter(acc.name, '挂机检测 -> 自动兑换');
@@ -731,12 +759,25 @@ class TaskScheduler {
                     this.sendNotification(
                       acc,
                       `🎉 天翼云自动兑换成功 - ${acc.name}`,
-                      `策略: ${reason}\n账号【${acc.name}】成功兑换【${rConf.prodName || rConf.prodId}】x${buyTimes}，共消耗 ${totalCost} 积分。`
+                      `策略: ${reason}\n账号【${acc.name}】成功兑换【${rConf.prodName || rConf.prodId}】x${buyTimes}，共消耗 ${totalCost} 积分。`,
+                      { type: 'redeem_success', account: acc.name, task: '自动兑换', status: '成功', points: totalCost }
                     );
                   } else if (isRisk) {
                     this.appendLog('Redeem', `[${acc.name}] 自动兑换触发风控已自动中止: ${lastMsg}`, 'error');
+                    this.sendNotification(
+                      acc,
+                      `❌ 天翼云自动兑换触发风控 - ${acc.name}`,
+                      `策略: ${reason}\n账号【${acc.name}】自动兑换【${rConf.prodName || rConf.prodId}】x${buyTimes} 触发风控/频率限制，已自动中止重试：${lastMsg}`,
+                      { type: 'redeem_fail', account: acc.name, task: '自动兑换', status: '触发风控' }
+                    );
                   } else {
                     this.appendLog('Redeem', `[${acc.name}] 自动兑换失败（已重试 3 次）: ${lastMsg}`, 'error');
+                    this.sendNotification(
+                      acc,
+                      `❌ 天翼云自动兑换失败 - ${acc.name}`,
+                      `策略: ${reason}\n账号【${acc.name}】自动兑换【${rConf.prodName || rConf.prodId}】x${buyTimes} 失败（已重试 3 次）：${lastMsg}`,
+                      { type: 'redeem_fail', account: acc.name, task: '自动兑换', status: '失败' }
+                    );
                   }
                 }
               }
@@ -745,6 +786,14 @@ class TaskScheduler {
             }
           } catch (e) {
             this.appendLog('Redeem', `[${acc.name}] 自动兑换执行异常: ${e.message}`, 'error');
+            try {
+              this.sendNotification(
+                acc,
+                `❌ 天翼云自动兑换异常 - ${acc.name}`,
+                `账号【${acc.name}】自动兑换执行异常: ${e.message}`,
+                { type: 'redeem_fail', account: acc.name, task: '自动兑换', status: '异常' }
+              );
+            } catch (e2) { /* 通知失败不得影响调度 */ }
           }
           }
         }
@@ -754,6 +803,14 @@ class TaskScheduler {
 
       } catch (err) {
         this.appendLog('Scheduler', `[${acc.name}] 任务执行链路异常: ${err.message}`, 'error');
+        try {
+          this.sendNotification(
+            this.getSettings(),
+            `❌ 定时任务执行链路异常 - ${acc.name}`,
+            `账号【${acc.name}】在定时任务执行链路中发生异常: ${err.message}`,
+            { type: 'scheduler_error', account: acc.name, task: '定时任务', status: '异常' }
+          );
+        } catch (e2) { /* 通知失败不得影响调度 */ }
       }
 
       // 账号间防风控离散随机退避 (仅在还有下一个账号时等待 5~15 秒)
@@ -795,7 +852,8 @@ class TaskScheduler {
       this.sendNotification(
         this.getSettings(),
         `🎉 天翼云电脑今日任务圆满达成 (${todayStr})`,
-        `今日自动化任务已全部达成：\n${detailText}\n所有任务均为原生协议极速直连，零 Chromium 内存占用！`
+        `今日自动化任务已全部达成：\n${detailText}\n所有任务均为原生协议极速直连，零 Chromium 内存占用！`,
+        { type: 'daily_summary' }
       );
     } else {
       const anySignPending = summaryResults.some(r => !r.sign);
@@ -811,7 +869,8 @@ class TaskScheduler {
       this.sendNotification(
         this.getSettings(),
         `⚡ 天翼云电脑定时任务已触发 (${todayStr})`,
-        `定时任务已触发执行，长连接正在后台持续挂机中：\n${detailText}`
+        `定时任务已触发执行，长连接正在后台持续挂机中：\n${detailText}`,
+        { type: 'daily_summary' }
       );
     }
 
